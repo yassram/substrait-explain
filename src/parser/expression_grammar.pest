@@ -161,7 +161,12 @@ function_head = _{ function_reference ~ sp ~ argument_list }
 // Plain calls are also parsed directly by the scalar-call adapter.
 function_call = { function_head ~ ":" ~ sp ~ type }
 // Parse arguments once; the output type applies to the whole expression.
-function_expression = { function_head ~ (whitespace+ ~ window_clause)? ~ ":" ~ sp ~ type }
+function_expression = {
+    &"in_list(" ~ function_reference ~ in_list_arguments ~ (call_output | !call_output_start)
+    | !"in_list(" ~ function_head ~ call_output
+}
+call_output = _{ (whitespace+ ~ window_clause)? ~ ":" ~ sp ~ type }
+call_output_start = _{ ":" | whitespace+ ~ "over" ~ sp ~ "(" }
 window_clause = { "over" ~ sp ~ "(" ~ sp ~ (window_attribute ~ (sp ~ "," ~ sp ~ window_attribute)* ~ (sp ~ ",")?)? ~ sp ~ ")" }
 window_attribute = { window_partition | window_order | window_rows | window_range | window_phase | window_invocation }
 window_partition = { "partition" ~ sp ~ "=" ~ sp ~ "[" ~ sp ~ (expression ~ (sp ~ "," ~ sp ~ expression)* ~ (sp ~ ",")?)? ~ sp ~ "]" }
@@ -196,13 +201,19 @@ cast_failure_behavior = { "?" | "!" }
 // (78:i32)::!i16     THROW_EXCEPTION
 cast_expression = { "(" ~ sp ~ expression ~ sp ~ ")" ~ sp ~ "::" ~ sp ~ cast_failure_behavior? ~ sp ~ type }
 
-// The scalar value and the ordered, variable-length option list are separate.
-in_list = { "in_list(" ~ sp ~ expression ~ sp ~ "," ~ sp ~ "[" ~ sp ~ (expression ~ (sp ~ "," ~ sp ~ expression)*)? ~ sp ~ "]" ~ sp ~ ")" }
+// A bare in_list call shares its arguments with the scalar spelling.
+// Check for an output type only after this rule has parsed the arguments.
+in_list_arguments = {
+    "(" ~ sp ~ (expression ~ (sp ~ "," ~ sp ~ in_list_second_argument
+        ~ (sp ~ "," ~ sp ~ expression)*)?)? ~ sp ~ ")"
+}
+in_list_second_argument = _{ in_list_options | !"[" ~ expression }
+in_list_options = { "[" ~ sp ~ (expression ~ (sp ~ "," ~ sp ~ expression)*)? ~ sp ~ "]" }
 
 // Top-level Expression Rule
 // Order matters for PEGs: Since an identifier can be a function call, we put that first.
 // cast_expression must come before expression_literal/function_call since it starts with "("
-expression = { if_then | cast_expression | in_list | function_expression | reference | expression_literal }
+expression = { if_then | cast_expression | function_expression | reference | expression_literal }
 
 // == Extensions ==
 // These rules are for parsing extension declarations, by line.

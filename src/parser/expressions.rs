@@ -809,9 +809,19 @@ impl ScopedParsePair for FunctionArguments {
         extensions: &SimpleExtensions,
         pair: Pair<Rule>,
     ) -> Result<Self, MessageParseError> {
-        assert_eq!(pair.as_rule(), Self::rule());
+        assert!(matches!(
+            pair.as_rule(),
+            Rule::argument_list | Rule::in_list_arguments
+        ));
         let mut arguments = Vec::new();
         for e in pair.into_inner() {
+            if e.as_rule() == Rule::in_list_options {
+                return Err(MessageParseError::invalid(
+                    Self::message(),
+                    e.as_span(),
+                    "list literals are not supported as scalar function arguments",
+                ));
+            }
             arguments.push(FunctionArgument {
                 arg_type: Some(ArgType::Value(Expression::parse_pair(extensions, e)?)),
             });
@@ -846,19 +856,6 @@ impl ParsedFunctionCall {
             options: vec![], // TODO: Function Options
             output_type,
         })
-    }
-
-    fn into_measure(self) -> Measure {
-        Measure {
-            measure: Some(AggregateFunction {
-                function_reference: self.function_reference,
-                arguments: self.arguments,
-                options: self.options,
-                output_type: Some(self.output_type),
-                ..Default::default()
-            }),
-            filter: None, // TODO: per-measure filters
-        }
     }
 
     fn into_window(self, attributes: WindowAttributes) -> WindowFunction {
@@ -935,29 +932,31 @@ impl ScopedParsePair for ScalarFunction {
     }
 }
 
-/// Keep the call and optional window binding separate until its context is known.
+/// A parsed call-shaped expression, retained for aggregate context.
 #[derive(Clone)]
-pub(crate) struct FunctionExpression {
-    call: ParsedFunctionCall,
-    window: Option<WindowAttributes>,
-}
+pub(crate) struct FunctionExpression(RexType);
 
 impl FunctionExpression {
     pub(crate) fn into_expression(self) -> Expression {
-        let rex_type = match self.window {
-            Some(attributes) => RexType::WindowFunction(self.call.into_window(attributes)),
-            None => RexType::ScalarFunction(self.call.into()),
-        };
         Expression {
-            rex_type: Some(rex_type),
+            rex_type: Some(self.0),
         }
     }
 
     pub(crate) fn into_measure(self) -> Option<Measure> {
-        match self.window {
-            None => Some(self.call.into_measure()),
-            Some(_) => None,
-        }
+        let RexType::ScalarFunction(call) = self.0 else {
+            return None;
+        };
+        Some(Measure {
+            measure: Some(AggregateFunction {
+                function_reference: call.function_reference,
+                arguments: call.arguments,
+                options: call.options,
+                output_type: call.output_type,
+                ..Default::default()
+            }),
+            filter: None, // TODO: per-measure filters
+        })
     }
 }
 
@@ -978,16 +977,37 @@ impl ScopedParsePair for FunctionExpression {
         let span = pair.as_span();
         let mut iter = RuleIter::from(pair.into_inner());
         let reference = iter.pop(Rule::function_reference);
-        let arguments = iter.pop(Rule::argument_list);
+        let arguments = iter
+            .try_pop(Rule::in_list_arguments)
+            .unwrap_or_else(|| iter.pop(Rule::argument_list));
         let clause = iter.try_pop(Rule::window_clause);
-        let output_type = iter.pop(Rule::r#type);
+        let output_type = iter.try_pop(Rule::r#type);
         iter.done();
+
+        let Some(output_type) = output_type else {
+            let in_list = parse_in_list(extensions, arguments)?;
+            return Ok(Self(RexType::SingularOrList(Box::new(in_list))));
+        };
+        if arguments.as_rule() == Rule::in_list_arguments {
+            // The built-in form allows these spaces. Ordinary calls do not.
+            let text = arguments.as_str();
+            if text.starts_with("( ") || text.ends_with(" )") {
+                return Err(MessageParseError::invalid(
+                    Self::message(),
+                    arguments.as_span(),
+                    "unexpected space next to the call parentheses",
+                ));
+            }
+        }
         let call =
             ParsedFunctionCall::parse_parts(extensions, reference, arguments, output_type, span)?;
-        let window = clause
-            .map(|clause| WindowAttributes::parse_pair(extensions, clause))
-            .transpose()?;
-        Ok(Self { call, window })
+        let rex_type = if let Some(clause) = clause {
+            let window = WindowAttributes::parse_pair(extensions, clause)?;
+            RexType::WindowFunction(call.into_window(window))
+        } else {
+            RexType::ScalarFunction(call.into())
+        };
+        Ok(Self(rex_type))
     }
 }
 
@@ -1255,30 +1275,36 @@ impl ScopedParsePair for Cast {
     }
 }
 
-impl ScopedParsePair for SingularOrList {
-    fn rule() -> Rule {
-        Rule::in_list
+fn parse_in_list(
+    extensions: &SimpleExtensions,
+    arguments: Pair<Rule>,
+) -> Result<SingularOrList, MessageParseError> {
+    assert_eq!(arguments.as_rule(), Rule::in_list_arguments);
+    let span = arguments.as_span();
+    let mut args = arguments.into_inner();
+    let (Some(value), Some(options), None) = (args.next(), args.next(), args.next()) else {
+        return Err(MessageParseError::invalid(
+            "SingularOrList",
+            span,
+            "expected a value and a bracketed list of options",
+        ));
+    };
+    if options.as_rule() != Rule::in_list_options {
+        return Err(MessageParseError::invalid(
+            "SingularOrList",
+            options.as_span(),
+            "expected a bracketed list of options",
+        ));
     }
-
-    fn message() -> &'static str {
-        "SingularOrList"
-    }
-
-    fn parse_pair(
-        extensions: &SimpleExtensions,
-        pair: Pair<Rule>,
-    ) -> Result<Self, MessageParseError> {
-        assert_eq!(pair.as_rule(), Self::rule());
-        let mut expressions = pair
-            .into_inner()
-            .map(|pair| Expression::parse_pair(extensions, pair));
-        let value = expressions.next().expect("in_list requires a value")?;
-        let options = expressions.collect::<Result<_, _>>()?;
-        Ok(Self {
-            value: Some(Box::new(value)),
-            options,
-        })
-    }
+    let value = Expression::parse_pair(extensions, value)?;
+    let options = options
+        .into_inner()
+        .map(|option| Expression::parse_pair(extensions, option))
+        .collect::<Result<_, _>>()?;
+    Ok(SingularOrList {
+        value: Some(Box::new(value)),
+        options,
+    })
 }
 
 impl ScopedParsePair for Expression {
@@ -1312,11 +1338,6 @@ impl ScopedParsePair for Expression {
                 rex_type: Some(RexType::IfThen(Box::new(IfThen::parse_pair(
                     extensions, inner,
                 )?))),
-            }),
-            Rule::in_list => Ok(Expression {
-                rex_type: Some(RexType::SingularOrList(Box::new(
-                    SingularOrList::parse_pair(extensions, inner)?,
-                ))),
             }),
             Rule::cast_expression => Ok(Expression {
                 rex_type: Some(RexType::Cast(Box::new(Cast::parse_pair(
@@ -2100,6 +2121,19 @@ mod tests {
             "if_then(true -> true , false -> false, _ -> false)",
             if_clause,
         );
+    }
+
+    #[test]
+    fn in_list_forms_use_the_shared_function_rule() {
+        for input in ["in_list($0, [10])", "in_list($0, $1):boolean"] {
+            let pair = parse_exact(Rule::expression, input);
+            let function = unwrap_single_pair(pair);
+            assert_eq!(function.as_rule(), Rule::function_expression);
+            assert_eq!(
+                function.into_inner().nth(1).unwrap().as_rule(),
+                Rule::in_list_arguments,
+            );
+        }
     }
 
     // ---- Tests for function_signature grammar rule ----

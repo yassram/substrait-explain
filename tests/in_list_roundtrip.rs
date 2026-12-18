@@ -80,3 +80,25 @@ fn missing_value_is_reported_without_losing_options() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(rendered.contains(", [10])"), "{rendered}");
 }
+
+#[test]
+fn roundtrips_builtin_and_scalar_in_list_in_the_same_plan() {
+    common::roundtrip_plan(
+        r#"=== Extensions
+URNs:
+  @  1: extension:example:scalar
+Functions:
+  #  1 @  1: in_list
+
+=== Plan
+Root[a, b, c]
+  Project[in_list($0, [$1, 10]), in_list(in_list(true, false):boolean, false):boolean, in_list($0, $1):boolean]
+    Read[items => id:i64, other_id:i64]"#,
+    );
+}
+
+#[test]
+fn bare_in_list_requires_bracketed_options() {
+    assert!(Parser::parse(&plan_text("in_list($0, $1)")).is_err());
+    assert!(Parser::parse(&plan_text("in_list($0, [10]):")).is_err());
+}
